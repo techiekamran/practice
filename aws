@@ -1,0 +1,511 @@
+# ECS AWS Infrastructure: ShiaHumsafar (Production)
+
+This document describes the AWS resources the matrimonial platform needs in production, how to create each one in the AWS Console, and which database and release steps to run. It is based on the code in this repository as it is today.
+
+It does not contain resource-creation scripts. Migration and data steps are included because they are application steps, not infrastructure setup.
+
+Region: **ap-south-1 (Mumbai)** for production, as chosen. Staging may use another region; see section 2.
+
+---
+
+## 1. What the application needs
+
+| Part of the app | Where it comes from | AWS resource |
+|---|---|---|
+| API (FastAPI + Gunicorn/Uvicorn, port 8000) | `Dockerfile`, `app/main.py` | ECS Fargate service behind an ALB |
+| Admin console (React build served at `/admin/`) | `Dockerfile` (admin-build stage) | Same API container |
+| Background photo screening | `app/worker.py` (`python -m app.worker`) | ECS Fargate service, no load balancer |
+| Database (PostgreSQL, async + Alembic) | `DATABASE_URL`, `DATABASE_URL_SYNC`, `app/core/config.py` | RDS for PostgreSQL |
+| Realtime chat transport and shared cache | `CHAT_REDIS_URL` (must be `rediss://`), `app/core/shared_cache.py` | ElastiCache for Redis OSS (TLS) |
+| Member photos, private selfies, uploads | `AWS_S3_ENABLED`, `AWS_S3_BUCKET`, `app/services/s3_service.py`, `private_storage.py` | S3 (private bucket), presigned URLs |
+| Photo screening queue | `PHOTO_SCREENING_QUEUE_URL`, `app/services/photo_queue.py` | SQS queue with a dead-letter queue |
+| Face liveness and face match | `FACE_LIVENESS_REGION`, `FACE_COMPARE_REGION`, `face_liveness_service.py` | Amazon Rekognition (Face Liveness, CompareFaces) |
+| Mobile login identity | `COGNITO_IDENTITY_POOL_ID`, `COGNITO_IDENTITY_REGION`, `COGNITO_DEVELOPER_PROVIDER_NAME` | Amazon Cognito identity pool (developer provider) |
+| Email OTP and verification mail | `SES_FROM_EMAIL`, `SES_REGION`, `email_delivery.py` | Amazon SES |
+| Container images | `buildspec.yml` (`ECR_REPOSITORY: matrimonial-api`) | ECR repository |
+| Build and image push | `buildspec.yml` | CodeBuild project |
+| Logs and alarms | `ApiLogGroupName`, `infra/alerts.yaml` | CloudWatch Logs, alarms, SNS |
+| Secrets | JWT, DB password, Razorpay, Cashfree, FCM, Google Play keys | AWS Secrets Manager |
+
+External services (not AWS, configured by keys only): Fast2SMS (OTP SMS), Razorpay (payments), Cashfree (DigiLocker), Firebase Cloud Messaging (push, `FCM_PROJECT_ID`), Google Play Billing (`GOOGLE_PLAY_*`), Sentry (`SENTRY_DSN`).
+
+Startup refuses to run in production unless the settings in `validate_production_settings()` are met. Those rules are the checklist for section 4.
+
+---
+
+## 2. Environments and regions
+
+| Setting | Production | Staging |
+|---|---|---|
+| Region | ap-south-1 (Mumbai) | Your choice; the staging URL in use is in ap-southeast-2 |
+| `APP_ENV` | `production` | `staging` |
+| Test accounts | Must be empty | Allowed |
+
+Open point: the settings currently use three regions.
+- `COGNITO_IDENTITY_REGION` defaults to ap-southeast-2.
+- `FACE_LIVENESS_REGION` defaults to ap-south-1.
+- The staging URL is in ap-southeast-2.
+
+For production, set all of them to ap-south-1 unless Cognito or Rekognition is not available there. Check availability in the console before you start.
+
+---
+
+## 3. Architecture
+
+```
+Member mobile app ──HTTPS──► Route 53 (api.<domain>) ──► ALB (HTTPS, ACM cert) ──► ECS service: api (Fargate, port 8000)
+Admin browser ─────HTTPS──► same ALB (/admin/ served by the API)                       │
+                                                                                       ├── RDS PostgreSQL (private subnets, TLS)
+                                                                                       ├── ElastiCache Redis (private subnets, TLS)
+                                                                                       ├── S3 private bucket (presigned URLs)
+                                                                                       ├── SQS photo queue ──► ECS service: worker (Fargate)
+                                                                                       ├── Rekognition, Cognito, SES (via NAT / VPC endpoints)
+                                                                                       └── Secrets Manager (task role)
+
+CodeBuild (buildspec.yml) ──► ECR repository matrimonial-api ──► ECS deploy (new task definition revision)
+CloudWatch Logs (API and worker) ──► metric filters ──► alarms ──► SNS email
+```
+
+Optional: CloudFront and AWS WAF in front of the ALB (see section 5.9).
+
+---
+
+## 4. Resources, in creation order
+
+Use one AWS account for production, with separate IAM roles for staff. Use the same naming pattern everywhere: `matrimonial-prod-<thing>`.
+
+Tags on every resource: `Project=matrimonial`, `Environment=production`, `Owner=<team>`.
+
+### 4.1 Account and billing guardrails
+
+1. **Billing → Budgets → Create budget**: monthly cost budget, alerts at 80% and 100%, email to the team.
+2. **IAM → Users**: no root access keys. Enable MFA on the root user.
+3. **IAM Identity Center** (or IAM groups): one group for deployers and one for read-only support.
+4. **CloudTrail → Create trail**: all regions, management events, log file validation on. Store logs in an S3 bucket with lifecycle rules.
+
+### 4.2 Network (VPC)
+
+Console: **VPC → Create VPC → VPC and more**.
+
+- Name: `matrimonial-prod`
+- IPv4 CIDR: `10.20.0.0/16`
+- Availability zones: 2 (3 is better for production if the budget allows)
+- Public subnets: 2
+- Private subnets: 2 (for ECS tasks, RDS, ElastiCache)
+- NAT gateways: 1 per AZ for production (1 in one AZ is cheaper but a single point of failure)
+- VPC endpoints: **S3 gateway** (free). Add interface endpoints for `ecr.api`, `ecr.dkr`, `logs`, `secretsmanager`, `sqs` later if NAT cost is high.
+
+Security groups (**EC2 → Security groups → Create**):
+
+| Name | Inbound | From |
+|---|---|---|
+| `sg-alb` | 443 (and 80 for redirect) | 0.0.0.0/0 |
+| `sg-api` | 8000 | `sg-alb` |
+| `sg-worker` | none | — |
+| `sg-rds` | 5432 | `sg-api`, `sg-worker` |
+| `sg-redis` | 6379 | `sg-api`, `sg-worker` |
+
+Outbound: allow all (default) for ECS tasks.
+
+### 4.3 Secrets Manager
+
+Console: **Secrets Manager → Store a new secret → Other type of secret**. Create one secret per group, store key/value pairs, and use a KMS key you create (`matrimonial-prod-secrets`).
+
+Suggested secrets:
+
+| Secret name | Keys |
+|---|---|
+| `matrimonial/prod/app` | `JWT_SECRET_KEY` (at least 32 random characters), `SENTRY_DSN` |
+| `matrimonial/prod/db` | `DATABASE_URL`, `DATABASE_URL_SYNC` (filled in after 4.4) |
+| `matrimonial/prod/redis` | `CHAT_REDIS_URL` (`rediss://...`, filled in after 4.5) |
+| `matrimonial/prod/payments` | `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, `CASHFREE_CLIENT_ID`, `CASHFREE_CLIENT_SECRET` |
+| `matrimonial/prod/sms-push` | `FAST2SMS_API_KEY`, `FCM_SERVICE_ACCOUNT_JSON` |
+| `matrimonial/prod/google-play` | `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`, `GOOGLE_PLAY_RTDN_AUDIENCE`, `GOOGLE_PLAY_RTDN_SERVICE_ACCOUNT` (only when billing is enabled) |
+
+Do not put these values in the Dockerfile, in the repository, or in CodeBuild environment variables in plain text.
+
+### 4.4 RDS for PostgreSQL
+
+Console: **RDS → Create database**.
+
+- Engine: PostgreSQL (use the major version you test against; 16 is a common choice in 2026)
+- Templates: **Production**
+- DB instance identifier: `matrimonial-prod-db`
+- Master username: `matrimonial_admin`; **Manage master credentials in AWS Secrets Manager** (on)
+- Instance class: `db.t4g.medium` to start (`db.r6g.large` when load grows); enable **Multi-AZ**
+- Storage: gp3, 50 GiB, storage autoscaling up to 500 GiB
+- Connectivity: VPC `matrimonial-prod`, private subnets only, **Public access: No**, security group `sg-rds`
+- Encryption: on, with your KMS key
+- Backups: retention 14 days (or more), copy automatic backups to another region if required
+- Maintenance window: a low-traffic time in IST
+- Enhanced monitoring: on, 60 seconds
+- Performance Insights: on
+- Deletion protection: **on**
+- Parameter group: create `matrimonial-prod-pg` and set `rds.force_ssl = 1`
+
+After creation:
+1. Note the endpoint. Build `DATABASE_URL=postgresql+asyncpg://matrimonial_admin:<password>@<endpoint>:5432/matrimonial?ssl=require` and `DATABASE_URL_SYNC=postgresql+psycopg2://...`. Store both in `matrimonial/prod/db`. The password comes from the managed secret.
+2. Create the database `matrimonial` with a SQL client on a bastion or from the migration task (section 6).
+
+### 4.5 ElastiCache for Redis
+
+Console: **ElastiCache → Create cache → Redis OSS**, cluster mode **disabled**.
+
+- Name: `matrimonial-prod-redis`
+- Engine: Redis OSS 7.x
+- Node type: `cache.t4g.small`
+- Replicas: 1 replica in a second AZ, Multi-AZ with automatic failover on
+- Subnet group: `matrimonial-prod-private`
+- Security group: `sg-redis`
+- **Encryption in transit: on** (this makes the endpoint `rediss://`)
+- **Encryption at rest: on**
+- Auth token: **on**; store the token in `matrimonial/prod/redis`
+- Backups: 1 day retention
+
+Set `CHAT_REDIS_URL=rediss://:<auth-token>@<primary-endpoint>:6379/0`. The app refuses to start in production without `rediss://`.
+
+### 4.6 S3 buckets
+
+Console: **S3 → Create bucket**.
+
+**Bucket `matrimonial-prod-media`** (member photos and private selfies):
+- Region: ap-south-1
+- Block all public access: **on** (keep every block on)
+- Object Ownership: bucket owner enforced (ACLs disabled)
+- Default encryption: SSE-KMS with your key
+- Versioning: **enabled**
+- Lifecycle: move non-current versions to Glacier Instant Retrieval after 30 days; expire after 365 days
+- Bucket policy: deny non-TLS requests (`aws:SecureTransport` false)
+- CORS: none needed (the mobile app downloads through presigned URLs; add a rule only if browsers fetch directly)
+
+**Bucket `matrimonial-prod-logs`** (CloudTrail and ALB access logs): same block-public-access settings; lifecycle expiry after 90 days.
+
+Set `AWS_S3_ENABLED=true`, `AWS_S3_BUCKET=matrimonial-prod-media`, `AWS_REGION=ap-south-1`. Keep `AWS_S3_URL_EXPIRY_SECONDS` between 60 and 3600 (default 900).
+
+### 4.7 SQS queue for photo screening
+
+Console: **SQS → Create queue**.
+
+1. Create the dead-letter queue first: `matrimonial-prod-photo-screening-dlq`, type Standard, retention 14 days.
+2. Create `matrimonial-prod-photo-screening`: Standard queue, visibility timeout **120 seconds**, message retention 4 days, receive wait time 20 seconds (long polling), redrive policy to the DLQ with max receives **5**.
+3. Encryption: SSE-SQS or KMS.
+
+Set `PHOTO_SCREENING_QUEUE_URL` to the queue URL. Required in production when `PHOTO_SCREENING_ENABLED=true` (the default).
+
+### 4.8 Amazon SES (email)
+
+Console: **Amazon SES → Identities → Create identity → Domain**.
+
+1. Domain: `shiaahumsafar.com`. Enable **DKIM** (RSA 2048). Add the three CNAME records in Route 53 (use the **Publish to Route 53** button).
+2. Add a custom MAIL FROM subdomain (`mail.shiaahumsafar.com`) and the MX and SPF records it asks for.
+3. Create a DMARC TXT record at `_dmarc.shiaahumsafar.com` (start with `p=none` and move to `quarantine` after a few weeks).
+4. **Account dashboard → Request production access** (SES starts in the sandbox; sandbox only sends to verified addresses). Describe the transactional OTP and notification use, with bounce and complaint handling.
+5. **Configuration sets → Create**: `matrimonial-prod`, with event destinations for bounces and complaints to SNS. Set `SES_CONFIGURATION_SET=matrimonial-prod`.
+6. Set `SES_FROM_EMAIL=no-reply@shiaahumsafar.com`, `SES_REGION=ap-south-1`, `SUPPORT_EMAIL`, `SUPPORT_NOTIFY_EMAIL`.
+
+### 4.9 Amazon Rekognition and Cognito
+
+**Rekognition**: no resource to create. The task role needs permissions (section 4.13). Check the Face Liveness service is available in the production region (`FACE_LIVENESS_REGION`). Set `FACE_LIVENESS_REGION` and `FACE_COMPARE_REGION` to the same region, or leave the compare region empty.
+
+**Cognito identity pool**: Console: **Cognito → Identity pools → Create identity pool**.
+- Name: `matrimonial_prod_identity`
+- Authentication: **Enable access to unauthenticated identities: off**
+- Authentication provider: **Developer authenticated identities**, provider name `login.matrimonial.prod` (this must match `COGNITO_DEVELOPER_PROVIDER_NAME`)
+- Roles: create an authenticated role with the least permissions the app needs (for example, the S3 upload prefix for the member, if the mobile app uploads directly). Keep the default role minimal.
+
+Set `COGNITO_IDENTITY_POOL_ID`, `COGNITO_IDENTITY_REGION`, `COGNITO_DEVELOPER_PROVIDER_NAME`.
+
+### 4.10 ECR repository
+
+Console: **ECR → Create repository**.
+- Name: `matrimonial-api`
+- Image tag mutability: **Immutable**
+- Encryption: AES-256 or KMS
+- Scan on push: **on**
+- Lifecycle policy: keep the last 30 images; expire untagged after 7 days.
+
+### 4.11 Application Load Balancer and certificate
+
+1. **Certificate Manager → Request public certificate**: `api.shiaahumsafar.com` (add `admin` subdomain too if you use one). DNS validation with Route 53.
+2. **EC2 → Target groups → Create**: name `matrimonial-prod-api-tg`, type **IP addresses** (Fargate), protocol HTTP, port **8000**, VPC `matrimonial-prod`.
+   - Health check path: **`/api/v1/health`** (success codes 200)
+   - Healthy threshold 2, unhealthy 3, interval 15 seconds
+   - Deregistration delay 30 seconds
+3. **EC2 → Load balancers → Create → Application Load Balancer**
+   - Name: `matrimonial-prod-alb`, internet-facing, IPv4
+   - Subnets: the two public subnets; security group `sg-alb`
+   - Listener HTTPS 443: certificate from ACM, security policy `ELBSecurityPolicy-TLS13-1-2-2021-06`, forward to `matrimonial-prod-api-tg`
+   - Listener HTTP 80: redirect to HTTPS 443
+   - Access logs: on, to `matrimonial-prod-logs`
+   - Deletion protection: **on**
+4. Route 53: **Hosted zones → shiaahumsafar.com → Create record**: `api`, type A (alias), target the ALB.
+
+Application settings tied to the ALB:
+- `TRUST_PROXY_HEADERS=true`
+- `TRUSTED_PROXY_IPS` must be the IP addresses of the load balancer nodes. Those change, so either allow the ALB's VPC CIDR (`10.20.0.0/16`) or put the ALB behind CloudFront and use CloudFront's network list. Confirm this choice before go-live (open point).
+- `ALLOWED_HOSTS=api.shiaahumsafar.com`
+- `CORS_ORIGINS` = explicit HTTPS origins only (for example `https://admin.shiaahumsafar.com`, `https://shiaahumsafar.com`)
+
+### 4.12 IAM roles for ECS
+
+Console: **IAM → Roles → Create role → Elastic Container Service Task**.
+
+**`matrimonial-prod-task-execution`** (pulls images and reads secrets):
+- Attach `AmazonECSTaskExecutionRolePolicy`.
+- Add an inline policy that allows `secretsmanager:GetSecretValue` on the `matrimonial/prod/*` secrets and `kms:Decrypt` on your KMS key.
+
+**`matrimonial-prod-task`** (what the app code uses):
+- `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket` on `matrimonial-prod-media` only.
+- `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:ChangeMessageVisibility`, `sqs:GetQueueAttributes`, `sqs:SendMessage` on the screening queue and its DLQ.
+- `rekognition:*` used by the app (Face Liveness session APIs and `CompareFaces`) — narrow to the actions in `face_liveness_service.py` after reviewing the code.
+- `ses:SendEmail`, `ses:SendRawEmail` on the verified identity.
+- `cognito-identity:GetId`, `cognito-identity:GetCredentialsForIdentity` on the identity pool (if the app calls Cognito from the backend).
+- `kms:Decrypt`, `kms:GenerateDataKey` on the media and secrets keys.
+
+Use one role per service if you want tighter separation (API and worker). Keep the same role for both at first.
+
+### 4.13 CloudWatch Logs
+
+Console: **CloudWatch → Log groups → Create**.
+- `/ecs/matrimonial-prod-api`, retention 90 days, KMS encryption
+- `/ecs/matrimonial-prod-worker`, retention 90 days
+
+The API must log `ERROR` lines and `Slow request` lines, because the alarms in 4.14 depend on them.
+
+### 4.14 Alarms and notifications
+
+Console: **SNS → Topics → Create topic**: standard, name `matrimonial-prod-alerts`, add an email subscription and confirm it.
+
+Create these alarms in **CloudWatch → Alarms → Create alarm**:
+
+| Alarm | Source | Condition |
+|---|---|---|
+| Error lines | Metric filter on the API log group, pattern `"ERROR"` | ≥ 5 in 5 minutes |
+| Slow requests | Metric filter pattern `"Slow request"` | ≥ 20 in 15 minutes |
+| No running API tasks | ECS `RunningTaskCount` for the api service | < 1 for 3 minutes |
+| No running worker tasks | ECS `RunningTaskCount` for the worker service | < 1 for 5 minutes |
+| DLQ has messages | SQS `ApproximateNumberOfMessagesVisible` on the DLQ | ≥ 1 |
+| RDS CPU | RDS `CPUUtilization` | > 80% for 15 minutes |
+| RDS free storage | RDS `FreeStorageSpace` | < 10 GiB |
+| ALB 5xx | ALB `HTTPCode_Target_5XX_Count` | ≥ 10 in 5 minutes |
+
+The repository already has `infra/alerts.yaml` that creates the topic, metric filters and the first three alarms in one CloudFormation stack. Use it only if your team is comfortable with CloudFormation. The steps above are the console equivalent.
+
+Sentry: create a project, copy the DSN into `matrimonial/prod/app` as `SENTRY_DSN`.
+
+### 4.15 ECS cluster and services
+
+**ECS → Clusters → Create cluster**: name `matrimonial-prod`, infrastructure **AWS Fargate**, Container Insights **on**.
+
+**Task definition: `matrimonial-api`** (ECS → Task definitions → Create new, launch type Fargate):
+- Task size: 1 vCPU, 2 GiB to start (adjust after load tests)
+- Task role `matrimonial-prod-task`; execution role `matrimonial-prod-task-execution`
+- Container `api`:
+  - Image: `<account>.dkr.ecr.ap-south-1.amazonaws.com/matrimonial-api:<tag>`
+  - Port 8000, HTTP
+  - Command override: none (the image default runs Gunicorn)
+  - Environment variables (non-secret): `APP_ENV=production`, `APP_DEBUG=false`, `AWS_REGION=ap-south-1`, `AWS_S3_ENABLED=true`, `AWS_S3_BUCKET=matrimonial-prod-media`, `PHOTO_SCREENING_QUEUE_URL=<queue>`, `SES_FROM_EMAIL`, `SES_REGION`, `SES_CONFIGURATION_SET`, `DATABASE_SSL=true`, `WEB_CONCURRENCY=2`, `PORT=8000`, `FCM_PROJECT_ID`, `CASHFREE_ENV=production`, `CASHFREE_DIGILOCKER_REDIRECT_URL`, `ADMIN_APP_URL=https://admin.shiaahumsafar.com/admin/`, `FACE_LIVENESS_REGION=ap-south-1`, `COGNITO_IDENTITY_REGION=ap-south-1`, `TEST_ACCOUNT_PHONES` and `TEST_ACCOUNT_EMAILS` **left empty**.
+  - Secrets (from Secrets Manager, using the ARN plus key name): all keys listed in section 4.3.
+  - Log driver: awslogs to `/ecs/matrimonial-prod-api`
+  - Health check: leave it to the ALB target group (the container has no separate health command)
+- Set `GOOGLE_PLAY_ENABLED=false` and `RAZORPAY_IN_APP_ENABLED` as your release plan says.
+
+**Task definition: `matrimonial-worker`**: same image, same secrets and environment. Override the command to `python -m app.worker`. Task size 0.5 vCPU, 1 GiB. Log group `/ecs/matrimonial-prod-worker`.
+
+**Service `matrimonial-api`**: ECS → cluster → Create service
+- Launch type Fargate, platform LATEST, revision of `matrimonial-api`
+- Subnets: private. Security group `sg-api`. Public IP: off.
+- Load balancer: `matrimonial-prod-alb`, listener 443, target group `matrimonial-prod-api-tg`
+- Desired tasks: 2. Deployment: rolling, minimum healthy 100%, maximum 200%
+- Circuit breaker: **on, with rollback**
+- Health check grace period: 60 seconds
+- Auto scaling: target tracking on average CPU 60%, min 2, max 6
+
+**Service `matrimonial-worker`**: same, without a load balancer. Desired tasks 1 (2 for production if photo volume is high). Auto scaling on SQS `ApproximateNumberOfMessagesVisible` if needed.
+
+### 4.16 CodeBuild (build and push)
+
+Console: **CodeBuild → Create build project**.
+- Name: `matrimonial-api-build`
+- Source: GitHub (or CodeCommit) repository, branch `main`; use a webhook for pushes or start builds manually
+- Environment: managed image, Amazon Linux, standard, **privileged mode on** (needed for Docker)
+- Environment variables: `AWS_DEFAULT_REGION=ap-south-1`
+- Service role: create one with `ecr:GetAuthorizationToken`, `ecr:BatchCheckLayerAvailability`, `ecr:PutImage`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload`, `sts:GetCallerIdentity`, and `logs:*` on its own log group.
+- Buildspec: use the file in the repository (`buildspec.yml`)
+- Logs: CloudWatch `/codebuild/matrimonial-api-build`
+
+The build runs `pip-audit` and `npm audit` as warnings. Read the output before each release; those are the only dependency scans in the pipeline.
+
+Deploy step (manual for now): after the image is pushed, create a new task definition revision with the new image tag and update both ECS services. Add CodePipeline later if you want the deploy automated.
+
+### 4.17 CloudFront and WAF (optional, recommended)
+
+If you use them:
+
+1. **WAF → Web ACLs → Create** in **us-east-1** (CloudFront requires it), scope CloudFront. Add AWS managed rule groups: Core rule set, Known bad inputs, IP reputation. Add a rate-based rule on `/api/v1/auth/*` (for example 300 requests per 5 minutes per IP).
+2. **CloudFront → Create distribution**:
+   - Origin: `api.shiaahumsafar.com` (the ALB), protocol HTTPS only
+   - Viewer protocol: redirect HTTP to HTTPS
+   - Cache policy: **CachingDisabled** (the API is dynamic)
+   - Origin request policy: AllViewer
+   - Web ACL: the WAF created above
+   - Alternate domain name: `api.shiaahumsafar.com` (then point Route 53 at CloudFront instead of the ALB and update `TRUSTED_PROXY_IPS` as noted in 4.11)
+
+Photos stay in S3 and are served through presigned URLs, so CloudFront is not required for them. If you later want CDN caching for photos, add a separate distribution with Origin Access Control to the media bucket.
+
+### 4.18 Route 53 summary
+
+| Record | Type | Target |
+|---|---|---|
+| `api.shiaahumsafar.com` | A (alias) | ALB (or CloudFront) |
+| `admin.shiaahumsafar.com` | A (alias) | ALB, if the admin has its own host name |
+| `mail.shiaahumsafar.com` | MX and TXT | SES (from 4.8) |
+| `_dmarc.shiaahumsafar.com` | TXT | DMARC policy |
+
+Website (`shiaahumsafar.com`, landing page) is hosted separately on Cloudflare, not in this stack.
+
+---
+
+## 5. Database and release steps (run in this order)
+
+All application steps run from a **one-off ECS task** using the `matrimonial-api` task definition, with a command override. Do not run migrations inside the web containers.
+
+### 5.1 Before the first production deploy
+
+1. Confirm the production values in `matrimonial/prod/*` are set and the app starts with `APP_ENV=production` (the startup check runs `validate_production_settings`).
+2. Take a manual RDS snapshot: **RDS → Databases → matrimonial-prod-db → Actions → Take snapshot**. Name it `pre-release-YYYYMMDD`.
+3. Confirm the snapshot is available before continuing.
+
+### 5.2 Apply database migrations (release job)
+
+Console: **ECS → Clusters → matrimonial-prod → Run new task**
+- Launch type Fargate; task definition `matrimonial-api` (latest revision)
+- Network: private subnets, security group `sg-api`, public IP off
+- Container override: command `alembic upgrade head`
+- Run once per release, before the services are updated.
+
+The database head is currently **20261214_1000**. Migrations added recently, in order:
+
+| Revision | What it does | Risk |
+|---|---|---|
+| 20261210_1000 | Staff permission to schedule account deletion (off by default) | Low |
+| 20261211_1000 | Private coupons (hidden from the app list) and the staff permission to manage announcements | Low |
+| 20261212_1000 | Family details and hijab fields | Low (new table and columns) |
+| 20261213_1000 | Removes the social contact channel columns (`whatsapp_number`, `telegram_handle`, `instagram_handle`, `show_whatsapp`, `show_telegram`, `show_instagram`) | **Data loss.** Those values are gone after this migration. Confirm the business accepts this before running it. |
+| 20261214_1000 | Adds `can_apply_changes_directly` to staff permissions (default false) | Low |
+
+Check the result:
+```
+alembic current
+```
+It should print `20261214_1000 (head)`.
+
+### 5.3 Move local photos to S3 (one-time, only if local photo files exist)
+
+Run only if the old local media volume still has photos. Use a one-off task with the same image, and mount or copy the old files into the container first (the script reads from the local `uploads` folder).
+
+Command override:
+```
+python scripts/migrate_local_photos_to_s3.py
+```
+The script stops if a source file is missing, so it never silently drops a photo. Keep the local copy until you have checked a sample of S3 objects.
+
+### 5.4 Test accounts
+
+Test accounts are for staging only. The application refuses to start in production if `TEST_ACCOUNT_PHONES` or `TEST_ACCOUNT_EMAILS` is set. Do not run `scripts/create_test_accounts.py` against production.
+
+### 5.5 Deploy the new code
+
+1. Build with CodeBuild (section 4.16) and wait for the image tag to appear in ECR.
+2. Register a new `matrimonial-api` task definition revision with that tag. Repeat for `matrimonial-worker`.
+3. Run the release job (5.2) with the new revision.
+4. Update the `matrimonial-api` service to the new revision. Watch the deployment: the circuit breaker rolls back if the health check fails.
+5. Update the `matrimonial-worker` service to its new revision.
+
+### 5.6 Verify after deploy
+
+From a browser or `curl` (replace the host):
+```
+https://api.shiaahumsafar.com/api/v1/health
+https://api.shiaahumsafar.com/api/v1/health/db
+https://api.shiaahumsafar.com/api/v1/health/ready
+```
+- `/health` should return 200 right away.
+- `/health/db` checks the database.
+- `/health/ready` checks database, Redis and S3, as the runbook requires in production.
+
+Then check:
+- ECS target group: all targets healthy
+- CloudWatch: no `ERROR` lines in the first 15 minutes
+- Worker log: picking up SQS messages
+- Send a test OTP to a test phone you own through the app
+
+### 5.7 Roll back
+
+- ECS: update the service to the previous task definition revision. Database migrations are **not** reverted automatically.
+- Database: only restore from the snapshot from 5.1 if a migration caused data damage. Restoring loses data written after the snapshot, so decide this with the team first.
+
+---
+
+## 6. Production startup checklist (mirrors `validate_production_settings` in `app/core/config.py`)
+
+- [ ] `APP_ENV=production`
+- [ ] `APP_DEBUG=false`
+- [ ] `DATABASE_SSL` enabled (default in production)
+- [ ] `JWT_SECRET_KEY` is a unique value of at least 32 characters
+- [ ] `DATABASE_URL` and `DATABASE_URL_SYNC` point at RDS, not localhost
+- [ ] `CHAT_REDIS_URL` starts with `rediss://`
+- [ ] `FCM_PROJECT_ID`, `FAST2SMS_API_KEY` set
+- [ ] `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` set
+- [ ] `CASHFREE_CLIENT_ID`, `CASHFREE_CLIENT_SECRET`, `CASHFREE_ENV=production`, HTTPS `CASHFREE_DIGILOCKER_REDIRECT_URL`
+- [ ] `SES_FROM_EMAIL` set and verified
+- [ ] `AWS_S3_ENABLED=true`, `AWS_S3_BUCKET`, `AWS_REGION` set
+- [ ] `PHOTO_SCREENING_QUEUE_URL` set (screening is enabled by default)
+- [ ] `AWS_S3_URL_EXPIRY_SECONDS` between 60 and 3600
+- [ ] `CORS_ORIGINS` is an explicit list of HTTPS origins (no `*`)
+- [ ] `ALLOWED_HOSTS` is an explicit list
+- [ ] `TRUST_PROXY_HEADERS=true` and `TRUSTED_PROXY_IPS` set to the load balancer addresses
+- [ ] `ADMIN_APP_URL` is HTTPS and ends in `/admin/`
+- [ ] `SENTRY_DSN` set
+- [ ] `TEST_ACCOUNT_PHONES` and `TEST_ACCOUNT_EMAILS` empty
+- [ ] `SEND_LOCKED_PHOTO_URL` reviewed: the code comment says it is temporary and should be `false` before launch
+- [ ] Google Play values only if `GOOGLE_PLAY_ENABLED=true`
+
+---
+
+## 7. Operations
+
+### 7.1 Backups
+- RDS: automated backups 14 days, manual snapshot before each release, Multi-AZ on.
+- S3: versioning on; lifecycle rules as in 4.6.
+- Secrets Manager: rotate the DB password every 90 days (RDS integration does this).
+
+### 7.2 Scaling and cost
+- API: 2 to 6 tasks on CPU target tracking (4.15). Look at p95 latency before raising the maximum.
+- Worker: 1 to 2 tasks. Watch the queue depth and the DLQ.
+- RDS: start at `db.t4g.medium`; move up when CPU stays above 60% at peak.
+- Biggest recurring costs: NAT gateways, RDS, and Rekognition per liveness session. Check the budget (4.1) monthly.
+
+### 7.3 Security
+- No public access to RDS, Redis, S3 or the worker.
+- Enforce TLS everywhere (ALB policy TLS 1.2+, RDS `rds.force_ssl`, Redis in-transit encryption, S3 bucket policy).
+- Review IAM roles once a quarter; remove unused permissions.
+- Keep dependencies current: act on `pip-audit` and `npm audit` output from CodeBuild.
+- Enable GuardDuty and Security Hub for the account (console toggles).
+
+### 7.4 Retention
+- Logs: 90 days in CloudWatch.
+- Photos and selfies: retention rules are in `app/services/retention_service.py`. Check them before setting S3 expiry, so you do not delete data the app still needs.
+
+---
+
+## 8. Open points to settle before go-live
+
+1. **Region for Cognito and Rekognition**: current defaults differ (ap-southeast-2 for Cognito, ap-south-1 for Face Liveness). Decide one region for production.
+2. **Trusted proxy addresses**: `TRUSTED_PROXY_IPS` must match the ALB (or CloudFront) addresses. Pick the approach in 4.11 / 4.17.
+3. **Social contact columns**: migration 20261213_1000 deletes data. Confirm before running.
+4. **`SEND_LOCKED_PHOTO_URL`**: currently `true` in code. The code comment says this lets anyone who reads the response open the original photo. Turn it off or add a blurred server-side copy before launch.
+5. **ContactChannel values** (`whatsapp`, `telegram`, `instagram`) still exist in the enum. Confirm they are no longer used before removing.
+6. **Existing documents**: `AWS_Infrastructure.md`, `AWS_Infrastructure_India.md` and `AWS_Production_Setup.md` overlap with this file. They are kept for now. Consider marking them as superseded once this one is reviewed.
+7. **Staging region**: decide whether staging stays in ap-southeast-2 or moves to ap-south-1.
+8. **Admin hosting**: the admin console is served by the API container under `/admin/`. Confirm the hostname you want for it.
