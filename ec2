@@ -1,0 +1,286 @@
+# EC2 AWS Infrastructure: ShiaHumsafar (Production)
+
+This is the EC2 alternative to `ECS_AWS_Infrastructure.md`. It keeps the same data, storage, messaging, email, face-check and build services. Only the compute layer changes: the API and the photo worker run as Docker containers on EC2 instances in Auto Scaling groups, instead of ECS Fargate services.
+
+Read `ECS_AWS_Infrastructure.md` for the reasons behind the database, Redis, S3, SQS, SES, Rekognition, Cognito and secrets choices. This document only lists what differs and how to set up the EC2 side.
+
+It does not contain resource-creation scripts. The release, migration and deploy commands in section 7 are operator commands that run on an instance, not resource creation.
+
+Region: **ap-south-1 (Mumbai)**.
+
+---
+
+## 1. ECS or EC2: what changes
+
+| Topic | ECS Fargate (other doc) | EC2 (this doc) |
+|---|---|---|
+| Servers to patch | None | You patch the OS and Docker (use Amazon Linux 2023 and Systems Manager Patch Manager) |
+| Container start and restart | ECS restarts failed tasks | systemd restarts the container; the Auto Scaling group replaces a broken instance |
+| Rolling deploy | Built into the service | You run the deploy steps in section 7 |
+| Scaling | Service auto scaling on tasks | Auto Scaling group on instances |
+| Secrets into the container | Secrets injected by ECS | Operator loads them from Secrets Manager into a root-only env file (section 4.4) |
+| Logs | awslogs driver | CloudWatch agent on each instance |
+| Cost at small scale | Higher per container | Often lower, but more work |
+
+Choose EC2 if your team already runs servers and wants full control of the host. Choose ECS if you want fewer moving parts.
+
+---
+
+## 2. Architecture
+
+```
+Member mobile app ──HTTPS──► Route 53 (api.<domain>) ──► ALB (HTTPS, ACM cert)
+                                                          │
+                                       Auto Scaling group: matrimonial-prod-api (2 to 6 instances, private subnets)
+                                         each instance runs the API container on port 8000 (Docker, systemd)
+                                                          │
+            ├── RDS PostgreSQL (private subnets, TLS)
+            ├── ElastiCache Redis (private subnets, TLS)
+            ├── S3 private bucket (presigned URLs)
+            ├── SQS photo queue ──► Auto Scaling group: matrimonial-prod-worker (1 to 2 instances)
+            ├── Rekognition, Cognito, SES (via NAT or VPC endpoints)
+            └── Secrets Manager (read by the operator when the env file is loaded)
+
+CodeBuild (buildspec.yml) ──► ECR repository matrimonial-api
+Systems Manager (Session Manager, Run Command, Patch Manager) ──► instances (no SSH)
+CloudWatch agent ──► log groups ──► metric filters ──► alarms ──► SNS email
+```
+
+---
+
+## 3. Resources, in creation order
+
+Naming: `matrimonial-prod-<thing>`. Tags on every resource: `Project=matrimonial`, `Environment=production`, `Owner=<team>`.
+
+### 3.1 Account guardrails
+Same as the ECS document, section 4.1: budget with alerts, MFA on root, Identity Center groups, CloudTrail.
+
+### 3.2 Network (VPC)
+Same as the ECS document, section 4.2. Create the VPC `matrimonial-prod` (10.20.0.0/16), two public and two private subnets, NAT gateways, and the S3 gateway endpoint.
+
+Security groups:
+
+| Name | Inbound | From |
+|---|---|---|
+| `sg-alb` | 443 (and 80 for redirect) | 0.0.0.0/0 |
+| `sg-api` | 8000 | `sg-alb` |
+| `sg-worker` | none | — |
+| `sg-rds` | 5432 | `sg-api`, `sg-worker` |
+| `sg-redis` | 6379 | `sg-api`, `sg-worker` |
+| `sg-ops` | none | (instances use Session Manager, so no SSH port is opened) |
+
+Outbound: allow all.
+
+### 3.3 Secrets Manager
+Same secrets as the ECS document, section 4.3. Use the same names:
+- `matrimonial/prod/app`, `matrimonial/prod/db`, `matrimonial/prod/redis`, `matrimonial/prod/payments`, `matrimonial/prod/sms-push`, `matrimonial/prod/google-play`
+
+### 3.4 RDS for PostgreSQL
+Same as the ECS document, section 4.4: `matrimonial-prod-db`, Multi-AZ, encrypted, private, deletion protection on, `rds.force_ssl = 1`. Build `DATABASE_URL` and `DATABASE_URL_SYNC` with `?ssl=require` and store them in `matrimonial/prod/db`.
+
+### 3.5 ElastiCache for Redis
+Same as the ECS document, section 4.5: `matrimonial-prod-redis`, Redis OSS 7, one replica, in-transit and at-rest encryption on, auth token on. `CHAT_REDIS_URL=rediss://...` in `matrimonial/prod/redis`.
+
+### 3.6 S3 buckets
+Same as the ECS document, section 4.6: `matrimonial-prod-media` (private, versioned, KMS, TLS-only policy) and `matrimonial-prod-logs`.
+
+### 3.7 SQS photo screening queue
+Same as the ECS document, section 4.7: `matrimonial-prod-photo-screening` with DLQ `matrimonial-prod-photo-screening-dlq`, visibility timeout 120 seconds, redrive after 5 receives.
+
+### 3.8 Amazon SES
+Same as the ECS document, section 4.8: domain identity `shiaahumsafar.com`, DKIM, MAIL FROM, DMARC, production access, configuration set `matrimonial-prod`.
+
+### 3.9 Rekognition and Cognito
+Same as the ECS document, section 4.9. Keep the Rekognition region and Cognito region the same (open point 1 in the ECS document).
+
+### 3.10 ECR repository
+Same as the ECS document, section 4.10: `matrimonial-api`, immutable tags, scan on push, lifecycle policy.
+
+### 3.11 Load balancer and certificate
+Same as the ECS document, section 4.11, with these differences:
+- Target group `matrimonial-prod-api-tg`: target type **Instances** (not IP), port **8000**, health check path `/api/v1/health`.
+- The load balancer's listeners and access logs stay the same.
+- `TRUSTED_PROXY_IPS`: the ALB nodes are in your public subnets. Use the ALB's subnet CIDRs (or the `10.20.0.0/16` range) and confirm the choice (open point 2 in the ECS document).
+
+Route 53 `api.shiaahumsafar.com` → ALB alias.
+
+### 3.12 IAM roles for EC2
+Console: **IAM → Roles → Create role → AWS service → EC2**.
+
+**`matrimonial-prod-instance`** (attached to every instance as its instance profile):
+- `AmazonSSMManagedInstanceCore` (Session Manager and Run Command)
+- `CloudWatchAgentServerPolicy` (logs and metrics)
+- `AmazonEC2ContainerRegistryReadOnly` (pull images from ECR)
+- Inline policy for the app's own calls, as in the ECS document, section 4.12 (`matrimonial-prod-task`): S3 on `matrimonial-prod-media`, SQS on the queue and DLQ, Rekognition, SES, Cognito identity, and KMS on the media and secrets keys.
+
+Use one instance profile for API and worker at first. If you want separation later, create a second profile for the worker with only the SQS and S3 permissions.
+
+Do not give the instances `secretsmanager:GetSecretValue`. The operator loads secrets into the env file (section 4.4) with an admin role, so the instance does not need to read them itself.
+
+### 3.13 CloudWatch Logs and alarms
+Same as the ECS document, sections 4.13 and 4.14: log groups `/ec2/matrimonial-prod-api` and `/ec2/matrimonial-prod-worker`, SNS topic `matrimonial-prod-alerts`, metric filters for `"ERROR"` and `"Slow request"`, and alarms.
+
+The "no running tasks" alarm changes:
+- Use the **ALB** `HealthyHostCount` for the API target group: alarm when it is below 1 for 3 minutes.
+- Use the **Auto Scaling group** `GroupInServiceInstances` for the worker group: alarm when it is below 1 for 5 minutes.
+
+Install the CloudWatch agent on the instances through Systems Manager (**Systems Manager → Distributor → AmazonCloudWatchAgent → Install**), then select the log files or the Docker `stdout` source in the agent configuration.
+
+---
+
+## 4. Compute
+
+### 4.1 Launch template for the API
+Console: **EC2 → Launch templates → Create launch template**.
+
+- Name: `matrimonial-prod-api-lt`
+- AMI: **Amazon Linux 2023** (latest, from the AMI catalog)
+- Instance type: `t3.medium` to start (`c6i.large` when CPU is busy at peak)
+- Key pair: **Don't include** (use Session Manager)
+- Network: do not set a subnet here (the Auto Scaling group chooses)
+- Security group: `sg-api`
+- IAM instance profile: `matrimonial-prod-instance`
+- Detailed monitoring: on
+- Storage: 20 GiB gp3, encrypted with your KMS key
+- Metadata: **IMDSv2 required** (hop limit 1, so containers cannot reach it)
+- Advanced details → Termination protection: off. Instance stop protection: off.
+- Tags: `Name=matrimonial-prod-api`
+
+The instance needs Docker and the app's env file. Install Docker and set up the systemd unit through the **runbook** in section 7.1. Keep those steps in a Systems Manager Run Command document, not in a shell script you keep in the repository.
+
+### 4.2 Launch template for the worker
+Same as 4.1 with these changes:
+- Name: `matrimonial-prod-worker-lt`
+- Instance type: `t3.small`
+- Security group: `sg-worker`
+- Systemd unit runs `python -m app.worker` (section 7.1)
+
+### 4.3 Auto Scaling groups
+Console: **EC2 → Auto Scaling groups → Create**.
+
+**`matrimonial-prod-api`**
+- Launch template: `matrimonial-prod-api-lt` (latest version)
+- Network: `matrimonial-prod` VPC, **private subnets**
+- Load balancing: attach to `matrimonial-prod-api-tg`
+- Health checks: **ELB** (not EC2), grace period 120 seconds
+- Capacity: desired 2, minimum 2, maximum 6
+- Scaling policy: target tracking, average CPU 60%
+- Instance refresh: rolling, minimum healthy 90%, instance warmup 180 seconds
+- Termination policy: `OldestLaunchTemplate`, `OldestInstance`
+- Lifecycle hooks: none for now
+
+**`matrimonial-prod-worker`**
+- Launch template: `matrimonial-prod-worker-lt`
+- Network: private subnets
+- No load balancer
+- Health checks: EC2
+- Capacity: desired 1, minimum 1, maximum 2
+- Scaling policy: step scaling on the SQS `ApproximateNumberOfMessagesVisible` metric (scale out above 50 messages)
+
+### 4.4 Loading the env file (on each instance)
+Each instance needs `/etc/matrimonial/api.env` (or `worker.env`), owned by root with mode `600`. It holds every non-secret setting from the ECS document, section 4.15, plus the secret values.
+
+Operator steps (run by someone with an admin role, through Session Manager or Run Command, never copied into the repository):
+1. Read each secret with `aws secretsmanager get-secret-value --secret-id <name> --query SecretString --output text`.
+2. Write the `KEY=value` lines into the env file.
+3. Set the file mode to 600 and the owner to root.
+
+Because a new instance has no env file, the **launch template user data** must not contain secret values. Pick one of these before go-live (open point, section 8):
+- Run the env steps through Systems Manager Run Command when the instance starts (recommended), or
+- Keep the env file in an encrypted EBS-backed S3 object and let the instance read it with `matrimonial-prod-instance` (requires the S3 read permission on that object only).
+
+### 4.5 ECR login and image pull
+The instance profile has ECR read access. Log in with `aws ecr get-login-password` and pull `matrimonial-api:<tag>`.
+
+---
+
+## 5. Database and release steps (run in this order)
+
+Same as the ECS document, section 5, with these differences: the release job runs on **one instance** (not a one-off ECS task). Run it from Session Manager on any API instance.
+
+### 5.1 Before the first production deploy
+1. Confirm the env file is present and the app starts with `APP_ENV=production`.
+2. Take a manual RDS snapshot `pre-release-YYYYMMDD` and wait for it to become available.
+
+### 5.2 Migrations (release step, once per release)
+On one API instance, with the Docker image for the new tag:
+```
+docker run --rm --env-file /etc/matrimonial/api.env <account>.dkr.ecr.ap-south-1.amazonaws.com/matrimonial-api:<tag> alembic upgrade head
+```
+Then check:
+```
+docker run --rm --env-file /etc/matrimonial/api.env <account>.dkr.ecr.ap-south-1.amazonaws.com/matrimonial-api:<tag> alembic current
+```
+It should print `20261214_1000 (head)` (or the newest revision you expect).
+
+Migration risks are the same as the ECS document, section 5.2. Read the **20261213_1000** row before running it: it deletes the social contact columns.
+
+### 5.3 Photo move (one-time, only if local photo files exist)
+Same as the ECS document, section 5.3. Copy the local media folder onto the instance, then run:
+```
+docker run --rm --env-file /etc/matrimonial/api.env -v /srv/uploads:/app/uploads <image> python scripts/migrate_local_photos_to_s3.py
+```
+
+### 5.4 Test accounts
+Same rule as the ECS document: never in production.
+
+---
+
+## 6. Deploy steps
+
+1. Build with CodeBuild (ECS document, section 4.16). Note the new tag.
+2. Run the migration step (5.2) with the new tag.
+3. Update the launch template: create a **new version** that sets the image tag in the systemd unit or in the env file used by the unit (`IMAGE_TAG=<tag>`).
+4. Start an **instance refresh** on `matrimonial-prod-api` (rolling, 90% minimum healthy). The ALB only sends traffic to instances that pass `/api/v1/health`.
+5. Repeat step 3 and 4 for `matrimonial-prod-worker` (the worker has no load balancer, so keep the desired count at 1 during the refresh and accept a short gap in screening).
+6. Verify (section 7.3).
+
+Rollback: set the launch template back to the previous version and start another instance refresh. Database migrations are not reversed automatically.
+
+---
+
+## 7. Operating the instances
+
+### 7.1 Install and start the container (once per launch template version)
+Use a **Systems Manager Run Command** document (or the **Automation** runbook) with these steps, run on each new instance:
+1. Install Docker: `dnf install -y docker` and `systemctl enable --now docker`.
+2. Log in to ECR and pull the image for the tag in the launch template.
+3. Create a systemd unit named `matrimonial-api.service` that runs the container with `--env-file /etc/matrimonial/api.env`, publishes `8000:8000`, uses `--restart unless-stopped`, and writes logs to `journald`.
+4. Enable and start the unit.
+
+Use `matrimonial-worker.service` for the worker. It runs the same image with `python -m app.worker` as the command and does not publish a port.
+
+The CloudWatch agent (section 3.13) collects the journal output.
+
+### 7.2 Patching
+- Patch Manager → Patch policy: Amazon Linux 2023 default baseline, weekly maintenance window in IST at a low-traffic time.
+- Rebuild the launch template and do an instance refresh each month, so new instances start patched.
+
+### 7.3 Verify after deploy
+From a browser or `curl`:
+```
+https://api.shiaahumsafar.com/api/v1/health
+https://api.shiaahumsafar.com/api/v1/health/db
+https://api.shiaahumsafar.com/api/v1/health/ready
+```
+Then check:
+- Target group: all instances healthy
+- CloudWatch: no `ERROR` lines in the first 15 minutes
+- Worker log: picking up SQS messages
+- Send a test OTP to a test phone you own
+
+### 7.4 Access
+- Operators use **Session Manager** (**Systems Manager → Session Manager → Start session**). Log session output to CloudWatch or S3.
+- No SSH key pairs and no port 22 on any security group.
+
+---
+
+## 8. Open points to settle before go-live
+
+1. **Secrets delivery to new instances** (section 4.4): Run Command at start-up, or an encrypted object read with the instance profile. Pick one.
+2. **Region for Cognito and Rekognition**: the code defaults differ (ap-southeast-2 and ap-south-1). Decide one for production.
+3. **Trusted proxy addresses**: `TRUSTED_PROXY_IPS` must match the ALB addresses. Confirm the subnet range (section 3.11).
+4. **Social contact columns**: migration 20261213_1000 deletes data. Confirm before running it.
+5. **`SEND_LOCKED_PHOTO_URL`** is `true` in code. Turn it off, or add a blurred server-side copy, before launch.
+6. **Worker capacity**: one worker may not keep up at peak photo upload. Watch the queue depth alarm.
+7. **Team skills**: EC2 needs patching, Docker updates and instance refreshes that ECS does for you. Confirm the team can run them.
